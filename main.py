@@ -1,10 +1,95 @@
-from flask import Flask, render_template_string, request, redirect, url_for, session
+from flask import Flask, render_template_string, request, redirect, url_for, session, g
 import json
+import sqlite3
+import os
+import time
+from datetime import datetime
+import joblib
+import pandas as pd
 
 # Flask 앱 초기화
 app = Flask(__name__)
 # 세션 데이터를 암호화하기 위한 시크릿 키 설정
 app.secret_key = "gaboda_secret"
+
+# ========================================
+# DB config (avoid OneDrive locks)
+# ========================================
+DB_PATH = r"C:\temp\travis.db"
+
+def ensure_db_path():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+
+def get_db():
+    if 'db' not in g:
+        ensure_db_path()
+        g.db = sqlite3.connect(
+            DB_PATH,
+            timeout=60.0,
+            isolation_level=None,
+            check_same_thread=False
+        )
+        g.db.execute('PRAGMA journal_mode=WAL')
+        g.db.execute('PRAGMA synchronous=NORMAL')
+        g.db.execute('PRAGMA busy_timeout=10000')
+    return g.db
+
+@app.teardown_appcontext
+def close_db(error):
+    db = g.pop('db', None)
+    if db is not None:
+        try:
+            db.close()
+        except Exception:
+            pass
+
+def init_db():
+    ensure_db_path()
+    conn = sqlite3.connect(DB_PATH, timeout=60.0, isolation_level=None, check_same_thread=False)
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('PRAGMA synchronous=NORMAL')
+    conn.execute('PRAGMA busy_timeout=10000')
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS survey_responses (
+            ID TEXT PRIMARY KEY,
+            Base_MBTI TEXT,
+            Actual_Label TEXT,
+            TraVTI_Label TEXT,
+            TraVTI_Vector TEXT,
+            Score_EI REAL,
+            Score_SN REAL,
+            Score_TF REAL,
+            Score_JP REAL,
+            Stamina REAL,
+            Alcohol REAL,
+            Q1 TEXT, Q2 TEXT, Q3 TEXT, Q4 TEXT, Q5 TEXT,
+            Q6 TEXT, Q7 TEXT, Q8 TEXT, Q9 TEXT, Q10 TEXT,
+            Q11 TEXT, Q12 TEXT, Q13 TEXT, Q14 TEXT, Q15 TEXT,
+            Q16 TEXT, Q17 TEXT, Q18 TEXT, Q19 TEXT, Q20 TEXT,
+            Q1_Val REAL, Q2_Val REAL, Q3_Val REAL, Q4_Val REAL, Q5_Val REAL,
+            Q6_Val REAL, Q7_Val REAL, Q8_Val REAL, Q9_Val REAL, Q10_Val REAL,
+            Q11_Val REAL, Q12_Val REAL, Q13_Val REAL, Q14_Val REAL, Q15_Val REAL,
+            Q16_Val REAL, Q17_Val REAL, Q18_Val REAL, Q19_Val REAL, Q20_Val TEXT
+        )
+    ''')
+    conn.close()
+
+def generate_next_id():
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute('SELECT MAX(ID) FROM survey_responses')
+    row = cursor.fetchone()
+    result = row[0] if row else None
+    if result is None:
+        next_num = 1000
+    else:
+        try:
+            current_num = int(result.split('-')[-1])
+            next_num = current_num + 1
+        except Exception:
+            next_num = 1000
+    return f"TRV-NEW-{next_num}"
 
 # ========================================
 # 공통 HTML 헤더 (모든 페이지에서 사용)
@@ -250,7 +335,11 @@ def index():
                     </div>
                 </div>
             </div>
-        </main>
+        
+        
+</main>
+
+        
     </body></html>
     """)
 
@@ -422,9 +511,8 @@ def test():
             "type": "text",
             "placeholder": "예) 교토 - 전통 일본 건축물의 오래된 감성"
         }
+
     }
-    
-    # 질문 데이터를 JSON으로 변환
     questions_json = json.dumps(questions)
     
     # 테스트 페이지 HTML 템플릿 (모든 질문을 JavaScript로 관리)
@@ -462,6 +550,8 @@ def test():
         <script>
             const QUESTIONS = {questions_json};
             let answers = JSON.parse(localStorage.getItem('answers')) || [];
+            let answerIndices = JSON.parse(localStorage.getItem('answer_indices')) || [];
+            if (!Array.isArray(answerIndices)) {{ answerIndices = []; }}
             let currentQuestion = 1;
 
             // 페이지 로드 시 첫 번째 질문 표시
@@ -512,7 +602,7 @@ def test():
                     submitBtn.onclick = () => {{
                         const textAnswer = document.getElementById('text-answer').value.trim();
                         if (textAnswer) {{
-                            selectOption(0, textAnswer);
+                            selectOption(null, textAnswer);
                         }} else {{
                             alert('도시와 이유를 입력해주세요.');
                         }}
@@ -541,7 +631,9 @@ def test():
             function selectOption(optionIdx, optionText) {{
                 // 답변 저장
                 answers[currentQuestion - 1] = optionText;
+                answerIndices[currentQuestion - 1] = optionIdx;
                 localStorage.setItem('answers', JSON.stringify(answers));
+                localStorage.setItem('answer_indices', JSON.stringify(answerIndices));
                 
                 // 모든 질문 완료 시 (20개 질문)
                 if (currentQuestion === 20) {{
@@ -549,12 +641,13 @@ def test():
                     fetch('/submit-answers', {{
                         method: 'POST',
                         headers: {{ 'Content-Type': 'application/json' }},
-                        body: JSON.stringify({{ answers: answers }})
+                        body: JSON.stringify({{ answers: answers, answer_indices: answerIndices }})
                     }})
                     .then(response => response.json())
                     .then(data => {{
                         if (data.redirect) {{
                             localStorage.removeItem('answers');
+                            localStorage.removeItem('answer_indices');
                             window.location.href = data.redirect;
                         }}
                     }});
@@ -583,21 +676,139 @@ def test():
 # ========================================
 @app.route('/submit-answers', methods=['POST'])
 def submit_answers():
-    # 클라이언트에서 보낸 답변 데이터 받기
-    data = request.get_json()
+    data = request.get_json() or {}
     answers = data.get('answers', [])
-    
-    # 세션에 답변 저장
-    session['answers'] = answers
-    
-    # 결과 페이지로 리다이렉트
-    return {'redirect': '/result'}
+    answer_indices = data.get('answer_indices', [])
 
-# ========================================
-# 페이지 3: 결과 페이지 및 MBTI 선택
-# ========================================
+    session['answers'] = answers
+
+    if not answers or len(answers) != 20:
+        return {'success': False, 'error': f'Invalid answers count: {len(answers)}'}, 400
+
+    q_vals = []
+    for q_num in range(1, 21):
+        ans_text = answers[q_num - 1]
+        idx = None
+        if isinstance(answer_indices, list) and len(answer_indices) >= q_num:
+            idx = answer_indices[q_num - 1]
+        if q_num == 20:
+            q_val = ans_text
+        elif q_num == 6:
+            stamina_map = [0.2, 0.5, 0.75, 1.0]
+            q_val = stamina_map[int(idx)] if isinstance(idx, int) and 0 <= idx < len(stamina_map) else 0.2
+        elif q_num == 15:
+            alcohol_map = [0.9, 0.5, 0.1]
+            q_val = alcohol_map[int(idx)] if isinstance(idx, int) and 0 <= idx < len(alcohol_map) else 0.5
+        else:
+            if isinstance(idx, int):
+                q_val = 0 if idx == 0 else 1
+            else:
+                q_val = 0
+        q_vals.append(q_val)
+
+    q_vals_numeric = []
+    for i, val in enumerate(q_vals):
+        if i == 19:
+            q_vals_numeric.append(val)
+        else:
+            try:
+                q_vals_numeric.append(float(val))
+            except Exception:
+                q_vals_numeric.append(0.0)
+
+    # 스코어 계산: 인덱스 = Q번호 - 1
+    # E/I: Q5[4], Q8[7], Q14[13], Q19[18] (weight Q19: 1.5)
+    # S/N: Q7[6], Q9[8], Q10[9], Q17[16] (weight Q10: 1.5)
+    # T/F: Q11[10], Q12[11], Q13[12], Q16[15] (weight Q13: 1.5)
+    # J/P: Q1[0], Q2[1], Q3[2], Q18[17] (weight Q18: 1.5)
+    score_ei = (q_vals_numeric[4] + q_vals_numeric[7] + q_vals_numeric[13] + q_vals_numeric[18] * 1.5) / 4.5
+    score_sn = (q_vals_numeric[6] + q_vals_numeric[8] + q_vals_numeric[9] * 1.5 + q_vals_numeric[16]) / 4.5
+    score_tf = (q_vals_numeric[10] + q_vals_numeric[11] + q_vals_numeric[12] * 1.5 + q_vals_numeric[15]) / 4.5
+    score_jp = (q_vals_numeric[0] + q_vals_numeric[1] + q_vals_numeric[2] + q_vals_numeric[17] * 1.5) / 4.5
+
+    stamina = q_vals_numeric[5]
+    alcohol = q_vals_numeric[14]
+
+    survey_id = generate_next_id()
+    db = get_db()
+    cursor = db.cursor()
+
+    # 모델 로드 및 예측
+    try:
+        # 메타데이터 로드 (컬럼 정보 확인)
+        with open('rf_travel_model_metadata.json', 'r', encoding='utf-8') as f:
+            metadata = json.load(f)
+        
+        # 모델 로드
+        rf_model = joblib.load('rf_travel_model.joblib')
+        
+        # Q1~Q19 값 추출 (Q4_Val 제외)
+        q_vals_for_pred = []
+        for i in range(19):
+            if i != 3:  # Q4_Val (인덱스 3) 제외
+                q_vals_for_pred.append(q_vals_numeric[i])
+        
+        # DataFrame으로 변환 (컬럼 순서 일치)
+        feature_df = pd.DataFrame([q_vals_for_pred], columns=metadata['feature_columns'])
+        
+        # 예측
+        prediction = rf_model.predict(feature_df)[0]
+        travti_label = prediction  # 예측 결과를 TraVTI_Label에 저장
+    except Exception as e:
+        print(f"모델 예측 오류: {e}")
+        travti_label = None  # 모델 로드 실패 시 None 저장
+
+    insert_query = "INSERT INTO survey_responses (ID, Base_MBTI, Actual_Label, TraVTI_Label, TraVTI_Vector, Score_EI, Score_SN, Score_TF, Score_JP, Stamina, Alcohol, Q1, Q2, Q3, Q4, Q5, Q6, Q7, Q8, Q9, Q10, Q11, Q12, Q13, Q14, Q15, Q16, Q17, Q18, Q19, Q20, Q1_Val, Q2_Val, Q3_Val, Q4_Val, Q5_Val, Q6_Val, Q7_Val, Q8_Val, Q9_Val, Q10_Val, Q11_Val, Q12_Val, Q13_Val, Q14_Val, Q15_Val, Q16_Val, Q17_Val, Q18_Val, Q19_Val, Q20_Val) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    values = [
+        survey_id,
+        None, None, travti_label, None,
+        round(score_ei, 3), round(score_sn, 3), round(score_tf, 3), round(score_jp, 3),
+        stamina, alcohol
+    ] + answers + q_vals_numeric
+
+    for attempt in range(5):
+        try:
+            cursor.execute(insert_query, values)
+            break
+        except sqlite3.OperationalError as e:
+            if 'database is locked' in str(e).lower() and attempt < 4:
+                time.sleep(0.2 * (attempt + 1))
+                continue
+            raise
+
+    session['survey_id'] = survey_id
+    return {'success': True, 'redirect': '/result', 'survey_id': survey_id}, 200
+
 @app.route('/result')
 def result():
+    # DB에서 가장 최근 제출 데이터 조회
+    survey_id = session.get('survey_id')
+    travti_label = "UNKNOWN"
+    result_description = "당신의 여행 스타일을 분석 중입니다."
+    
+    if survey_id:
+        db = get_db()
+        cursor = db.cursor()
+        try:
+            cursor.execute("SELECT TraVTI_Label FROM survey_responses WHERE ID = ?", (survey_id,))
+            row = cursor.fetchone()
+            if row and row[0]:
+                travti_label = row[0]
+                # TraVTI_Label에 따른 설명 매핑
+                descriptions = {
+                    "INTP": "논리적 탐험가",
+                    "ESTJ": "효율적 리더",
+                    "ENFP": "자유로운 모험가",
+                    "INFJ": "신비한 영혼의 여행객",
+                    "ENTP": "도전적 발견자",
+                    "ISFP": "감성적 여유로운 여행객",
+                    "ISTJ": "계획적 방문객",
+                    "ESFP": "사교적 축제 열정가"
+                }
+                result_description = descriptions.get(travti_label, "세련된 도시의 미식가\n'The Urban Foodie'")
+        except Exception as e:
+            print(f"DB 조회 오류: {e}")
+    
     # 모든 MBTI 타입
     all_mbti_types = ["INTP", "ESTJ", "ENFP", "INFJ", "ENTP", "ISFP", "ISTJ", "ESFP"]
     # MBTI 타입 버튼들을 HTML로 생성
@@ -613,24 +824,29 @@ def result():
                 <div class="inline-block p-4 bg-blue-50 rounded-full mb-6 text-blue-500"><span class="material-symbols-outlined text-6xl">restaurant</span></div>
                 <!-- 결과 제목 -->
                 <h2 class="text-lg font-semibold text-blue-500 mb-2">당신의 여행 스타일은</h2>
-                <h1 class="text-5xl font-bold mb-6">세련된 도시의 미식가<br>'The Urban Foodie'</h1>
+                <h1 class="text-5xl font-bold mb-6">{travti_label}</h1>
+                <p class="text-xl text-blue-500 font-semibold mb-6">{result_description}</p>
                 <!-- 결과 설명 -->
                 <p class="text-lg text-slate-500 mb-16">현지인만 아는 미슐랭 가이드 맛집에서의 한 끼가 당신에겐 더 중요하죠.</p>
                 
                 <!-- 동행자 MBTI 선택 섹션 -->
                 <div class="text-left border-b border-slate-200 pb-4 mb-8">
-                    <h3 class="text-2xl font-bold mb-1">동행자 MBTI 추가하기</h3>
+                    <h3 class="text-2xl font-bold mb-1">동행자 추가하기</h3>
                 </div>
                 <!-- MBTI 그리드 (내 MBTI + 추가된 MBTI들 + 추가 버튼) -->
                 <div class="grid grid-cols-2 gap-6" id="mbti-grid">
                     <!-- 내 MBTI 표시 -->
                     <div class="bg-white p-6 rounded-2xl shadow-md border border-slate-100 flex items-center gap-5">
                         <div class="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500"><span class="material-symbols-outlined text-3xl">account_circle</span></div>
-                        <div class="text-left"><span class="text-[10px] bg-slate-900 text-white px-1.5 py-0.5 rounded">Me</span><h4 class="font-black text-2xl text-blue-500">ENTJ</h4></div>
+                        <div class="text-left"><span class="text-[10px] bg-slate-900 text-white px-1.5 py-0.5 rounded">Me</span><h4 class="font-black text-2xl text-blue-500">{travti_label}</h4></div>
                     </div>
-                    <!-- MBTI 추가 버튼 -->
-                    <div onclick="toggleSelector()" class="cursor-pointer border-2 border-dashed border-slate-200 p-6 rounded-2xl flex flex-col items-center justify-center gap-2 text-slate-400 hover:border-blue-500 hover:text-blue-500 transition-all" id="add-button">
-                        <span class="material-symbols-outlined text-3xl">add_circle</span><span class="text-sm font-semibold">새로운 MBTI 추가</span>
+                    <!-- 동행자 추가 드롭 존 -->
+                    <div ondragover="allowDrop(event)" ondrop="handleDrop(event)" class="border-2 border-dashed border-blue-300 bg-blue-50 p-8 rounded-2xl flex flex-col items-center justify-center gap-3 text-blue-400 transition-all hover:border-blue-500 hover:bg-blue-100" id="add-button">
+                        <span class="material-symbols-outlined text-5xl">person_add</span>
+                        <div class="text-center">
+                            <p class="text-sm font-semibold text-blue-600">우측 친구를 드래그하여</p>
+                            <p class="text-sm font-semibold text-blue-600">동행자를 추가하세요</p>
+                        </div>
                     </div>
                 </div>
             </section>
@@ -650,23 +866,125 @@ def result():
                 <a href="/group-recommendation" class="bg-blue-500 text-white font-bold py-4 px-10 rounded-full inline-block cursor-pointer hover:bg-blue-600 transition-colors">여행지 추천받기</a>
             </div></section>
         </main>
+        <!-- 우측 떠있는 동행자 선택 패널 -->
+        <div id="floating-panel-container" style="position: absolute; right: 160px; z-index: 50;">
+            <div style="background: white; border-radius: 20px; box-shadow: 0 20px 60px rgba(0,0,0,0.12); padding: 20px; min-width: 180px; border: 1px solid #e5e7eb; backdrop-filter: blur(10px); background-color: rgba(255,255,255,0.95);">
+                <p style="font-size: 20px; font-weight: 700; color: #6b7280; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 16px; text-align: center;">친구 목록</p>
+                <div style="display: flex; flex-direction: column; gap: 10px;">
+                    <div id="friend-kevin" draggable="true" ondragstart="handleDragStart(event, 'kevin')" onclick="addCompanionByClick('kevin')" style="padding: 12px 14px; background: #f9fafb; border: 1.5px solid #e5e7eb; border-radius: 12px; text-align: center; font-weight: 600; font-size: 15px; color: #1f2937; cursor: grab; transition: all 0.2s; user-select: none; box-shadow: 0 1px 3px rgba(0,0,0,0.05);" onmouseenter="if(!this.dataset.disabled) this.style.background='#dbeafe'" onmouseleave="if(!this.dataset.disabled) this.style.background='#f9fafb'">kevin</div>
+                    <div id="friend-혁수" draggable="true" ondragstart="handleDragStart(event, '혁수')" onclick="addCompanionByClick('혁수')" style="padding: 12px 14px; background: #f9fafb; border: 1.5px solid #e5e7eb; border-radius: 12px; text-align: center; font-weight: 600; font-size: 15px; color: #1f2937; cursor: grab; transition: all 0.2s; user-select: none; box-shadow: 0 1px 3px rgba(0,0,0,0.05);" onmouseenter="if(!this.dataset.disabled) this.style.background='#dbeafe'" onmouseleave="if(!this.dataset.disabled) this.style.background='#f9fafb'">혁수</div>
+                    <div id="friend-재혁" draggable="true" ondragstart="handleDragStart(event, '재혁')" onclick="addCompanionByClick('재혁')" style="padding: 12px 14px; background: #f9fafb; border: 1.5px solid #e5e7eb; border-radius: 12px; text-align: center; font-weight: 600; font-size: 15px; color: #1f2937; cursor: grab; transition: all 0.2s; user-select: none; box-shadow: 0 1px 3px rgba(0,0,0,0.05);" onmouseenter="if(!this.dataset.disabled) this.style.background='#dbeafe'" onmouseleave="if(!this.dataset.disabled) this.style.background='#f9fafb'">재혁</div>
+                    <div id="friend-민웅" draggable="true" ondragstart="handleDragStart(event, '민웅')" onclick="addCompanionByClick('민웅')" style="padding: 12px 14px; background: #f9fafb; border: 1.5px solid #e5e7eb; border-radius: 12px; text-align: center; font-weight: 600; font-size: 15px; color: #1f2937; cursor: grab; transition: all 0.2s; user-select: none; box-shadow: 0 1px 3px rgba(0,0,0,0.05);" onmouseenter="if(!this.dataset.disabled) this.style.background='#dbeafe'" onmouseleave="if(!this.dataset.disabled) this.style.background='#f9fafb'">민웅</div>
+                </div>
+            </div>
+        </div>
+
         <!-- 결과 페이지 스크립트 -->
         <script>
-            // 추가된 MBTI 목록 (초기값: "ENTJ"만 있음)
-            const addedMbti = ["ENTJ"];
+            // 추가된 MBTI 목록 (초기값: 예측된 MBTI로 설정)
+            const addedMbti = ["{travti_label}"];
             // 모든 MBTI 타입
             const allMbtiTypes = {json.dumps(all_mbti_types)};
 
-            // 페이지 로드 시 버튼 업데이트
+            // 페이지 로드 시 버튼 업데이트 및 스크롤 핸들러 설정
             window.addEventListener('load', function() {{
                 updateMbtiButtons();
+                updateFloatingPanelPosition();
             }});
+
+            // 스크롤 이벤트에서 플로팅 패널 위치 업데이트
+            window.addEventListener('scroll', function() {{
+                updateFloatingPanelPosition();
+            }});
+
+            function updateFloatingPanelPosition() {{
+                const panel = document.getElementById('floating-panel-container');
+                if (panel) {{
+                    const scrollY = window.scrollY;
+                    const viewportHeight = window.innerHeight;
+                    const targetY = scrollY + (viewportHeight / 2) - 150;
+                    panel.style.top = targetY + 'px';
+                }}
+            }}
 
             // MBTI 선택 박스 토글 (보이기/숨기기)
             function toggleSelector() {{
                 const box = document.getElementById('selector-box');
                 box.classList.toggle('hidden');
                 box.scrollIntoView({{ behavior: 'smooth' }});
+            }}
+
+            // Drag & Drop handlers for floating companions
+            function handleDragStart(e, name) {{
+                e.dataTransfer.setData('text/plain', name);
+            }}
+
+            function allowDrop(e) {{
+                e.preventDefault();
+            }}
+
+            function handleDrop(e) {{
+                e.preventDefault();
+                const name = e.dataTransfer.getData('text/plain');
+                if (!name) return;
+                // add companion card
+                addCompanionCard(name);
+            }}
+
+            function addCompanionCard(name) {{
+                if (addedMbti.includes(name)) return;
+                addedMbti.push(name);
+                updateFloatingFriendState(name);
+
+                const grid = document.getElementById('mbti-grid');
+                const newCard = document.createElement('div');
+                newCard.className = 'bg-white p-6 rounded-2xl shadow-md border border-slate-100 flex items-center gap-5 relative';
+                newCard.innerHTML = `
+                    <div class="w-16 h-16 rounded-full bg-blue-50 flex items-center justify-center text-blue-500">
+                        <span class="material-symbols-outlined text-3xl">account_circle</span>
+                    </div>
+                    <div class="text-left">
+                        <h4 class="font-black text-2xl text-blue-500">${{name}}</h4>
+                        <div class="text-sm text-slate-400">동행자</div>
+                    </div>
+                    <button onclick="deleteMbti('${{name}}', this.closest('div'))" class="absolute top-2 right-2 text-gray-400 hover:text-red-500 transition-colors">
+                        <span class="material-symbols-outlined text-xl">close</span>
+                    </button>
+                `;
+
+                // insert before add-button element
+                const addButton = document.getElementById('add-button');
+                grid.insertBefore(newCard, addButton);
+            }}
+
+            function addCompanionByClick(name) {{
+                addCompanionCard(name);
+            }}
+
+            function updateFloatingFriendState(name) {{
+                const friendEl = document.getElementById('friend-' + name);
+                if (friendEl) {{
+                    friendEl.dataset.disabled = 'true';
+                    friendEl.style.background = '#d1d5db';
+                    friendEl.style.color = '#9ca3af';
+                    friendEl.style.cursor = 'not-allowed';
+                    friendEl.style.opacity = '0.6';
+                    friendEl.draggable = false;
+                    friendEl.onclick = null;
+                }}
+            }}
+
+            function enableFloatingFriendState(name) {{
+                const friendEl = document.getElementById('friend-' + name);
+                if (friendEl) {{
+                    friendEl.dataset.disabled = '';
+                    friendEl.style.background = '#f9fafb';
+                    friendEl.style.color = '#1f2937';
+                    friendEl.style.cursor = 'grab';
+                    friendEl.style.opacity = '1';
+                    friendEl.draggable = true;
+                    friendEl.onclick = function() {{ addCompanionByClick(name); }};
+                }}
             }}
 
             // MBTI 버튼 업데이트 (이미 추가된 MBTI는 비활성화)
@@ -740,6 +1058,9 @@ def result():
                 // 카드 제거
                 cardElement.remove();
 
+                // 플로팅 아이콘 다시 활성화
+                enableFloatingFriendState(type);
+
                 // 버튼 업데이트
                 updateMbtiButtons();
             }}
@@ -759,7 +1080,7 @@ def group_recommendation():
     html_template = f"""<!DOCTYPE html><html class="light" lang="ko"><head>
     <meta charset="utf-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-    <title>가보다 | 가시다 AI 그룹 여행 추천 결과</title>
+    <title>TraVis | Travis AI 그룹 여행 추천 결과</title>
     <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
     <link href="https://fonts.googleapis.com/css2?family=Pretendard:wght@400;600;700;800;900&display=swap" rel="stylesheet"/>
     <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
@@ -841,8 +1162,40 @@ def group_recommendation():
                 </div>
             </div>
             
+            <!-- 일정 선택 섹션 -->
+            <div class="mb-12">
+                <div class="flex items-center justify-between px-2 mb-4">
+                    <h2 class="text-slate-900 text-2xl font-bold">2. 일정 선택하기</h2>
+                </div>
+                <div class="flex gap-4 items-center flex-wrap">
+                    <button onclick="selectItinerary('1박2일')" class="itinerary-btn flex h-12 shrink-0 items-center justify-center rounded-xl bg-white border border-slate-200 px-6 text-slate-700 font-medium hover:border-blue-500 transition-all" data-itinerary="1박2일">
+                        <span>1박 2일</span>
+                    </button>
+                    <button onclick="selectItinerary('2박3일')" class="itinerary-btn flex h-12 shrink-0 items-center justify-center rounded-xl bg-white border border-slate-200 px-6 text-slate-700 font-medium hover:border-blue-500 transition-all" data-itinerary="2박3일">
+                        <span>2박 3일</span>
+                    </button>
+                    <button onclick="selectItinerary('3박4일')" class="itinerary-btn flex h-12 shrink-0 items-center justify-center rounded-xl bg-white border border-slate-200 px-6 text-slate-700 font-medium hover:border-blue-500 transition-all" data-itinerary="3박4일">
+                        <span>3박 4일</span>
+                    </button>
+                    <button onclick="selectItinerary('4박5일')" class="itinerary-btn flex h-12 shrink-0 items-center justify-center rounded-xl bg-white border border-slate-200 px-6 text-slate-700 font-medium hover:border-blue-500 transition-all" data-itinerary="4박5일">
+                        <span>4박 5일</span>
+                    </button>
+                    <button onclick="selectItinerary('5박6일')" class="itinerary-btn flex h-12 shrink-0 items-center justify-center rounded-xl bg-white border border-slate-200 px-6 text-slate-700 font-medium hover:border-blue-500 transition-all" data-itinerary="5박6일">
+                        <span>5박 6일</span>
+                    </button>
+                </div>
+            </div>
+            
+            <!-- 맞춤형 AI 일정 생성 버튼 -->
+            <div class="text-center mb-16">
+                <button onclick="generateCustomItinerary()" class="inline-flex items-center gap-2 px-8 py-3 bg-blue-500 text-white font-bold rounded-xl hover:bg-blue-600 transition-colors shadow-md">
+                    <span class="material-symbols-outlined">auto_awesome</span>
+                    맞춤형 AI 일정 생성
+                </button>
+            </div>
+            
             <!-- AI 추천 관광지 섹션 -->
-            <div id="attractions-section" class="mb-10"></div>
+            <div id="attractions-section" class="mb-10" style="display: none;"></div>
             
             <!-- 추가 생성 버튼 -->
             <div class="text-center mb-16">
@@ -854,6 +1207,9 @@ def group_recommendation():
             
             <!-- 그룹 궁합 섹션 -->
             <div class="bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 text-white rounded-3xl shadow-2xl p-8 md:p-16 overflow-hidden relative">
+                <a href="/result" class="absolute top-6 left-6 inline-flex items-center justify-center w-12 h-12 rounded-full bg-white/10 hover:bg-white/20 transition-colors z-20">
+                    <span class="material-symbols-outlined text-white">arrow_back</span>
+                </a>
                 <div class="relative z-10 flex flex-col md:flex-row items-center gap-10">
                     <div class="flex-1">
                         <h2 class="text-3xl font-bold mb-4">우리 그룹이 잘 맞는 이유</h2>
@@ -921,6 +1277,7 @@ def group_recommendation():
     <script>
         const destinationsData = {destinations_json};
         let currentDestination = '일본';
+        let selectedItinerary = null;
         let visibleCount = 2;
         
         function selectDestination(destination) {{
@@ -939,6 +1296,38 @@ def group_recommendation():
             }});
             
             renderAttractions();
+        }}
+        
+        function selectItinerary(itinerary) {{
+            selectedItinerary = itinerary;
+            
+            // 버튼 스타일 업데이트
+            document.querySelectorAll('.itinerary-btn').forEach(btn => {{
+                if (btn.dataset.itinerary === itinerary) {{
+                    btn.classList.remove('bg-white', 'border', 'border-slate-200', 'text-slate-700');
+                    btn.classList.add('bg-blue-500', 'shadow-md', 'text-white');
+                }} else {{
+                    btn.classList.remove('bg-blue-500', 'shadow-md', 'text-white');
+                    btn.classList.add('bg-white', 'border', 'border-slate-200', 'text-slate-700');
+                }}
+            }});
+        }}
+
+        function generateCustomItinerary() {{
+            if (!selectedItinerary) {{
+                alert('일정을 선택해주세요');
+                return;
+            }}
+            
+            // 섹션 표시
+            const section = document.getElementById('attractions-section');
+            section.style.display = 'block';
+            
+            // 렌더링
+            renderAttractions();
+            
+            // 부드럽게 스크롤
+            section.scrollIntoView({{ behavior: 'smooth' }});
         }}
         
         function renderAttractions() {{
