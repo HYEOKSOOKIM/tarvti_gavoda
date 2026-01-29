@@ -1,13 +1,12 @@
-# pages/home.py
-# 1페이지: 홈 페이지 라우트
+from flask import Blueprint, render_template_string
+from shared import COMMON_HEAD, get_header
 
-def register_home_routes(app, COMMON_HEAD, get_header):
-    from flask import render_template_string
-    
-    @app.route('/')
-    def index():
-        """메인 랜딩 페이지 (TRIP MBTI 소개)"""
-        return render_template_string(f"""
+bp = Blueprint("home", __name__)
+
+@bp.route('/')
+def index():
+    # 메인 페이지를 렌더링 (TRIP MBTI 소개)
+    return render_template_string(f"""
     <!DOCTYPE html><html><head>{COMMON_HEAD}<title>TRIP MBTI</title></head>
     <body class="bg-white">
         {get_header('home')}
@@ -31,6 +30,14 @@ def register_home_routes(app, COMMON_HEAD, get_header):
                     </div>
                 </div>
             </div>
-        </main>
+        
+        
+</main>
+
+        
     </body></html>
     """)
+
+# ========================================
+# 페이지 2: MBTI 테스트 페이지
+# ========================================
